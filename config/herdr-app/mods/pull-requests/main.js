@@ -1,7 +1,7 @@
 // @ts-check
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { exec, theme, run, props, settings, shared, setShared, openOverlay, closeOverlay } from "herdr";
+import { exec, theme, run, props, settings, shared, setShared, openOverlay, closeOverlay, notify } from "herdr";
 
 const POLL_MS = 30_000;
 /** Bumped by the merge dialog so the panel refreshes right away. */
@@ -142,6 +142,21 @@ function failedChecks(checks) {
     seen.set(`${name}\n${url}`, { name, workflow: c.workflowName ?? null, url });
   }
   return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+}
+
+/** The GitHub Actions runs behind failed checks, from their links
+ *  (`…/actions/runs/<id>/job/…`). Other checks (Chromatic) can't be re-run here. */
+function failedRunIds(failed) {
+  return [...new Set(failed.map(c => c.url?.match(/\/actions\/runs\/(\d+)/)?.[1]).filter(Boolean))];
+}
+
+/** Re-runs each run's failed jobs and the jobs that depend on them; a toast says why if any can't. */
+async function rerunFailed(repo, runIds) {
+  const results = await Promise.all(runIds.map(id =>
+    exec("gh", ["run", "rerun", id, "--failed", "--repo", repo])
+      .catch(e => ({ code: 1, stdout: "", stderr: e.message ?? String(e) }))));
+  const errors = results.filter(r => r.code !== 0).map(r => (r.stderr || r.stdout).trim());
+  if (errors.length) notify({ title: "Couldn't re-run failed jobs", body: errors.join("\n"), level: "error" });
 }
 
 /** Collapse all checks into one rollup: success | failure | pending | null.
@@ -424,6 +439,7 @@ export default class PullRequests extends View {
       : REVIEW[pr.reviewDecision] ? { ...REVIEW[pr.reviewDecision], color: t[REVIEW[pr.reviewDecision].color] }
       : null;
     const failed = ci === "failure" ? failedChecks(pr.statusCheckRollup) : [];
+    const failedRuns = failedRunIds(failed);
 
     const dot = div().id(`ci-${key}`).flex().size(16).mt(1).flex_none().items_center().justify_center()
       .rounded(5).tooltip(ciTooltip(ci, failed.length))
@@ -449,6 +465,11 @@ export default class PullRequests extends View {
     const actions = [
       actionButton(`open-${key}`, "Open", "open", t, {
         onClick: () => exec("open", [pr.url]),
+      }),
+      failedRuns.length > 0 && actionButton(`rerun-${key}`, "Re-run failed", "refresh", t, {
+        busy: !!this.acting[`rerun-${key}`],
+        tooltip: `Re-run the failed jobs in ${failedRuns.length === 1 ? "its workflow run" : `${failedRuns.length} workflow runs`}`,
+        onClick: (_e, cx) => this.action(`rerun-${key}`, () => rerunFailed(repo, failedRuns), cx),
       }),
       pr.isDraft && actionButton(`ready-${key}`, "Ready", "ready", t, {
         busy: !!this.acting[`ready-${key}`],
