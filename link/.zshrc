@@ -26,7 +26,14 @@ function dotfiles() {
 src
 
 eval "$(mise activate zsh)"
+eval "$(direnv hook zsh)"
 
 # tabtab source for packages
 # uninstall by removing these lines
 [[ -f ~/.config/tabtab/zsh/__tabtab.zsh ]] && . ~/.config/tabtab/zsh/__tabtab.zsh || true
+# The following lines have been added by Docker Desktop to enable Docker CLI completions.
+fpath=(/Users/oyvind/.docker/completions $fpath)
+autoload -Uz compinit
+(( ${+_comps[docker]} )) || compinit
+# End of Docker CLI completions
+

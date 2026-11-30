@@ -62,6 +62,7 @@ recipes=(
   ffmpeg
   mise
   osv-scanner
+  direnv
 )
 
 brew_install_recipes
