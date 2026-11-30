@@ -176,14 +176,55 @@ function ciColor(status, t) {
   return t.dim;
 }
 
+/** The segmented control's lists. "review" is GitHub's own Review requests list:
+ *  asked of me by name or through one of my teams. */
+const LISTS = {
+  mine: { label: "Mine", filter: "--author=@me", empty: "No open pull requests" },
+  review: { label: "Review requested", filter: "--review-requested=@me", empty: "No reviews requested" },
+};
+const TABS = /** @type {const} */ (["mine", "review"]);
+const TAB_KEY = "pull-requests.tab";
+
+/** One list's open PRs (up to 30) with CI, review state and stack. Throws if the search fails. */
+async function loadPrs(filter) {
+  // Step 1: the search
+  const listResult = await exec("gh", [
+    "search", "prs", filter, "--state=open",
+    "--json", "number,title,url,isDraft,repository,author",
+    "--limit", "30",
+  ]);
+  if (listResult.code !== 0) throw new Error(listResult.stderr || "gh search failed");
+  const list = JSON.parse(listResult.stdout);
+
+  // Step 2: CI + reviewDecision per PR in parallel, and all stacks at once
+  const stacks = fetchStacks(list);
+  const details = await Promise.all(list.map(async (pr) => {
+    try {
+      const r = await exec("gh", [
+        "pr", "view", String(pr.number),
+        "--repo", pr.repository.nameWithOwner,
+        "--json", "number,title,body,url,isDraft,reviewDecision,statusCheckRollup",
+      ]);
+      if (r.code !== 0) return { ...pr, reviewDecision: null, statusCheckRollup: [] };
+      return { ...pr, ...JSON.parse(r.stdout) };
+    } catch {
+      return { ...pr, reviewDecision: null, statusCheckRollup: [] };
+    }
+  }));
+
+  const stackOf = await stacks;
+  return details.map((pr, i) => ({ ...pr, stack: stackOf[i] ?? null }));
+}
+
 export default class PullRequests extends View {
   init(_props, cx) {
     if (props()?.failed) return; // the checks popover: no polling
     if (props()?.merge) return this.initMergeDialog(cx);
     this.mergedSeen = shared(MERGED_KEY);
-    this.prs = [];
+    this.tab = localStorage.getItem(TAB_KEY) === "review" ? "review" : "mine";
+    // Both lists load on every refresh, so switching shows them at once and both counts are current.
+    this.lists = { mine: { prs: [], error: null }, review: { prs: [], error: null } };
     this.loading = true;
-    this.error = null;
     this.acting = {}; // action key -> true while a gh action is in flight
     this.fetching = 0; // refreshes in flight; the refresh icon spins meanwhile
     cx.timer.every(POLL_MS, (cx) => this.refresh(cx));
@@ -195,44 +236,27 @@ export default class PullRequests extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        // Step 1: list open PRs authored by me
-        const listResult = await exec("gh", [
-          "search", "prs",
-          "--author=@me", "--state=open",
-          "--json", "number,title,url,isDraft,repository",
-          "--limit", "30",
-        ]);
-        if (listResult.code !== 0) throw new Error(listResult.stderr || "gh search failed");
-        const list = JSON.parse(listResult.stdout);
-
-        // Step 2: fetch CI + reviewDecision per PR in parallel, and all stacks at once
-        const stacks = fetchStacks(list);
-        const details = await Promise.all(list.map(async (pr) => {
+        await Promise.all(TABS.map(async (tab) => {
+          const list = this.lists[tab];
           try {
-            const r = await exec("gh", [
-              "pr", "view", String(pr.number),
-              "--repo", pr.repository.nameWithOwner,
-              "--json", "number,title,body,url,isDraft,reviewDecision,statusCheckRollup",
-            ]);
-            if (r.code !== 0) return { ...pr, reviewDecision: null, statusCheckRollup: [] };
-            const d = JSON.parse(r.stdout);
-            return { ...pr, ...d };
-          } catch {
-            return { ...pr, reviewDecision: null, statusCheckRollup: [] };
+            list.prs = await loadPrs(LISTS[tab].filter);
+            list.error = null;
+          } catch (e) {
+            list.error = e.message ?? String(e);
           }
         }));
-
-        const stackOf = await stacks;
-        this.prs = details.map((pr, i) => ({ ...pr, stack: stackOf[i] ?? null }));
-        this.error = null;
-      } catch (e) {
-        this.error = e.message ?? String(e);
       } finally {
         this.loading = false;
         this.fetching--;
         cx.notify();
       }
     });
+  }
+
+  selectTab(tab, cx) {
+    this.tab = tab;
+    localStorage.setItem(TAB_KEY, tab);
+    cx.notify();
   }
 
   async action(label, fn, cx) {
@@ -388,29 +412,47 @@ export default class PullRequests extends View {
 
     const header = h_flex().h(30).flex_none().px(10).gap(8).items_center()
       .text_size(12)
-      .child(div().flex_none().font_medium().text_color(t.foreground).child("Pull requests"))
-      .child(div().flex_1().truncate().text_color(t.dim)
-        .child(this.prs.length > 0 ? `${this.prs.length} open` : ""))
+      .child(div().flex_1().truncate().font_medium().text_color(t.foreground).child("Pull requests"))
       .child(iconButton("pr-refresh", "mods/pull-requests/refresh.svg", "Refresh",
         (_e, cx) => this.refresh(cx), this.fetching > 0))
       .child(iconButton("pr-close", "mods/pane/close.svg", "Hide · ⌘⇧H",
         () => run("layout.hide", { id: "prs" })));
 
+    // Mine | Review requested, each with its count once loaded.
+    const segment = (tab) => {
+      const active = this.tab === tab;
+      return h_flex().id(`tab-${tab}`).flex_1().min_w(0).h(22).px(6).gap(5)
+        .items_center().justify_center().rounded(5).border_1()
+        .text_size(11.5).font_medium()
+        .border_color(active ? t.border : "#00000000").bg(active ? t.raised : "#00000000")
+        .text_color(active ? t.foreground : t.muted)
+        .when(!active, el => el.cursor_pointer().hover(s => s.text_color(t.foreground))
+          .on_click((_e, cx) => this.selectTab(tab, cx)))
+        .child(div().truncate().child(LISTS[tab].label))
+        .when(!this.loading, el => el.child(div().flex_none().text_color(t.dim)
+          .child(String(this.lists[tab].prs.length))));
+    };
+    const tabs = h_flex().flex_none().mx(10).mb(4).p(2).gap(2).rounded(7).bg(t.hover)
+      .children(TABS.map(segment));
+
     const card = (body) => v_flex().id("pr-root").size_full().min_h(0)
       .overflow_hidden().bg(t.background).border_l(1).border_color(t.border)
       .text_color(t.foreground).text_size(13)
       .child(header)
+      .child(tabs)
       .child(body);
     const notice = (title, detail) => v_flex().flex_1().p(20).gap(4).items_center().justify_center()
       .child(div().text_size(12.5).text_color(t.muted).child(title))
       .when(Boolean(detail), el => el.child(div().text_size(11.5).text_color(t.dim).child(detail)));
 
-    if (this.loading && !this.prs.length) return card(notice("Loading pull requests…"));
-    if (this.error) return card(notice("Couldn't load pull requests", this.error));
-    if (!this.prs.length) return card(notice("No open pull requests"));
+    const { prs, error } = this.lists[this.tab];
+    const mine = this.tab === "mine";
+    if (this.loading && !prs.length) return card(notice("Loading pull requests…"));
+    if (error) return card(notice("Couldn't load pull requests", error));
+    if (!prs.length) return card(notice(LISTS[this.tab].empty));
 
     const byRepo = new Map();
-    for (const pr of this.prs) {
+    for (const pr of prs) {
       const repo = pr.repository.nameWithOwner;
       if (!byRepo.has(repo)) byRepo.set(repo, []);
       byRepo.get(repo).push(pr);
@@ -424,7 +466,7 @@ export default class PullRequests extends View {
           .child(div().truncate().child(repo.split("/")[1]))
           .child(div().child(String(prs.length)))
       );
-      for (const pr of prs) rows.push(this.prRow(pr, repo, t));
+      for (const pr of prs) rows.push(this.prRow(pr, repo, t, mine));
     }
 
     return card(
@@ -432,7 +474,9 @@ export default class PullRequests extends View {
     );
   }
 
-  prRow(pr, repo, t) {
+  /** A PR's row. `mine`: with my actions (Re-run failed, Ready, Merge); a review
+   *  request gets only Open, and its author instead. */
+  prRow(pr, repo, t, mine) {
     const key = `${repo}#${pr.number}`;
     const ci = rollup(pr.statusCheckRollup);
     const review = pr.isDraft ? { label: "Draft", color: t.muted, neutral: true }
@@ -466,18 +510,18 @@ export default class PullRequests extends View {
       actionButton(`open-${key}`, "Open", "open", t, {
         onClick: () => exec("open", [pr.url]),
       }),
-      failedRuns.length > 0 && actionButton(`rerun-${key}`, "Re-run failed", "refresh", t, {
+      mine && failedRuns.length > 0 && actionButton(`rerun-${key}`, "Re-run failed", "refresh", t, {
         busy: !!this.acting[`rerun-${key}`],
         tooltip: `Re-run the failed jobs in ${failedRuns.length === 1 ? "its workflow run" : `${failedRuns.length} workflow runs`}`,
         onClick: (_e, cx) => this.action(`rerun-${key}`, () => rerunFailed(repo, failedRuns), cx),
       }),
-      pr.isDraft && actionButton(`ready-${key}`, "Ready", "ready", t, {
+      mine && pr.isDraft && actionButton(`ready-${key}`, "Ready", "ready", t, {
         busy: !!this.acting[`ready-${key}`],
         tooltip: "Mark ready for review",
         onClick: (_e, cx) => this.action(`ready-${key}`, () =>
           exec("gh", ["pr", "ready", String(pr.number), "--repo", repo]), cx),
       }),
-      !pr.isDraft && pr.reviewDecision === "APPROVED" && actionButton(`merge-${key}`, "Merge", "merge", t, {
+      mine && !pr.isDraft && pr.reviewDecision === "APPROVED" && actionButton(`merge-${key}`, "Merge", "merge", t, {
         primary: true,
         onClick: () => openOverlay({
           mod: "pull-requests", kind: "dialog", modal: true, width: 640,
@@ -493,8 +537,9 @@ export default class PullRequests extends View {
       .child(dot)
       .child(v_flex().flex_1().min_w(0).gap(6)
         .child(div().text_size(13).font_medium().text_color(t.foreground).child(listTitle(pr.title)))
-        .child(h_flex().gap(6).items_center()
-          .child(div().text_size(11.5).text_color(t.dim).child(`#${pr.number}`))
+        .child(h_flex().gap(6).items_center().min_w(0)
+          .child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim)
+            .child(!mine && pr.author?.login ? `#${pr.number} · ${pr.author.login}` : `#${pr.number}`))
           .when(Boolean(chip), el => el.child(chip))
           .when(Boolean(stackChip), el => el.child(stackChip)))
         .child(h_flex().gap(7).pt(1).children(actions)));
