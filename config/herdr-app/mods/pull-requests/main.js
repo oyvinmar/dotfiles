@@ -8,6 +8,8 @@ const POLL_MS = 30_000;
 const MERGED_KEY = "pull-requests.merged";
 /** GitHub's refusal to merge a stacked PR through GraphQL (`gh pr merge`). */
 const STACKED = /part of a stack|asynchronous merge/i;
+/** GitHub's primary or secondary rate limit. */
+const RATE_LIMITED = /rate limit/i;
 
 /**
  * Squash-merges through the async REST API, the only way to merge a stacked PR
@@ -36,38 +38,18 @@ async function mergeAsync(repo, number, body, cx) {
 }
 
 /**
- * Each PR's place in a GitHub stack, in one GraphQL call (`gh pr view` has no
- * stack field): `{ position, size, below }` or null, in the order of `prs`.
- * `below` is the open PRs under it, which merging it merges too. Never throws:
- * without stacks the list still shows, and merging falls back on GitHub's error.
+ * A PR's place in a GitHub stack, from its `stackEntry` and `stack` fields:
+ * `{ position, size, below }` or null. `below` is the open PRs under it,
+ * which merging it merges too.
  */
-async function fetchStacks(prs) {
-  if (!prs.length) return [];
-  const fields = prs.map((pr, i) => {
-    const [owner, name] = pr.repository.nameWithOwner.split("/");
-    return `p${i}: repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) {
-      pullRequest(number: ${Number(pr.number)}) {
-        stackEntry { position }
-        stack { size entries(first: 50) { nodes { position pullRequest { number title state } } } }
-      }
-    }`;
-  });
-  try {
-    const r = await exec("gh", ["api", "graphql", "-f", `query={ ${fields.join("\n")} }`]);
-    const data = JSON.parse(r.stdout)?.data ?? {};
-    return prs.map((_pr, i) => {
-      const pr = data[`p${i}`]?.pullRequest;
-      const position = pr?.stackEntry?.position;
-      if (!pr?.stack || position == null) return null;
-      const below = (pr.stack.entries?.nodes ?? [])
-        .filter(e => e.position < position && e.pullRequest?.state === "OPEN")
-        .sort((a, b) => a.position - b.position)
-        .map(e => ({ number: e.pullRequest.number, title: e.pullRequest.title }));
-      return { position, size: pr.stack.size, below };
-    });
-  } catch {
-    return [];
-  }
+function stackOf(pr) {
+  const position = pr.stackEntry?.position;
+  if (!pr.stack || position == null) return null;
+  const below = (pr.stack.entries?.nodes ?? [])
+    .filter(e => e.position < position && e.pullRequest?.state === "OPEN")
+    .sort((a, b) => a.position - b.position)
+    .map(e => ({ number: e.pullRequest.number, title: e.pullRequest.title }));
+  return { position, size: pr.stack.size, below };
 }
 
 function stackTooltip(stack) {
@@ -179,41 +161,52 @@ function ciColor(status, t) {
 /** The segmented control's lists. "review" is GitHub's own Review requests list:
  *  asked of me by name or through one of my teams. */
 const LISTS = {
-  mine: { label: "Mine", filter: "--author=@me", empty: "No open pull requests" },
-  review: { label: "Review requested", filter: "--review-requested=@me", empty: "No reviews requested" },
+  mine: { label: "Mine", query: "author:@me", empty: "No open pull requests" },
+  review: { label: "Review requested", query: "review-requested:@me", empty: "No reviews requested" },
 };
 const TABS = /** @type {const} */ (["mine", "review"]);
 const TAB_KEY = "pull-requests.tab";
 
-/** One list's open PRs (up to 30) with CI, review state and stack. Throws if the search fails. */
-async function loadPrs(filter) {
-  // Step 1: the search
-  const listResult = await exec("gh", [
-    "search", "prs", filter, "--state=open",
-    "--json", "number,title,url,isDraft,repository,author",
-    "--limit", "30",
-  ]);
-  if (listResult.code !== 0) throw new Error(listResult.stderr || "gh search failed");
-  const list = JSON.parse(listResult.stdout);
+const PR_FIELDS = `
+  number title body url isDraft reviewDecision
+  repository { nameWithOwner } author { login }
+  stackEntry { position }
+  stack { size entries(first: 50) { nodes { position pullRequest { number title state } } } }
+  commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+    __typename
+    ... on CheckRun { name status conclusion startedAt detailsUrl checkSuite { workflowRun { workflow { name } } } }
+    ... on StatusContext { context state targetUrl createdAt }
+  } } } } } }`;
 
-  // Step 2: CI + reviewDecision per PR in parallel, and all stacks at once
-  const stacks = fetchStacks(list);
-  const details = await Promise.all(list.map(async (pr) => {
-    try {
-      const r = await exec("gh", [
-        "pr", "view", String(pr.number),
-        "--repo", pr.repository.nameWithOwner,
-        "--json", "number,title,body,url,isDraft,reviewDecision,statusCheckRollup",
-      ]);
-      if (r.code !== 0) return { ...pr, reviewDecision: null, statusCheckRollup: [] };
-      return { ...pr, ...JSON.parse(r.stdout) };
-    } catch {
-      return { ...pr, reviewDecision: null, statusCheckRollup: [] };
-    }
-  }));
+/** A check context in the shape `gh pr view --json statusCheckRollup` gives. */
+function toCheck(c) {
+  return c.__typename === "CheckRun"
+    ? { ...c, workflowName: c.checkSuite?.workflowRun?.workflow?.name ?? null }
+    : { ...c, startedAt: c.createdAt };
+}
 
-  const stackOf = await stacks;
-  return details.map((pr, i) => ({ ...pr, stack: stackOf[i] ?? null }));
+/**
+ * Every list's open PRs (up to 30 each) with CI, review state and stack, in one
+ * GraphQL request: `{ mine: [...], review: [...] }`. A request per PR, all at
+ * once, tripped GitHub's secondary rate limit. Throws if the request fails.
+ */
+async function loadPrs() {
+  const searches = TABS.map(tab =>
+    `${tab}: search(query: ${JSON.stringify(`is:pr is:open ${LISTS[tab].query}`)}, type: ISSUE, first: 30) { nodes { ...pr } }`);
+  const query = `query { ${searches.join("\n")} }\nfragment pr on PullRequest { ${PR_FIELDS} }`;
+  const r = await exec("gh", ["api", "graphql", "-f", `query=${query}`]);
+  let json = null;
+  try { json = JSON.parse(r.stdout); } catch { /* reported below */ }
+  if (r.code !== 0 || !json?.data) {
+    throw new Error(json?.errors?.[0]?.message ?? json?.message ?? (r.stderr || r.stdout || "gh api graphql failed").trim());
+  }
+  return Object.fromEntries(TABS.map(tab => [tab, (json.data[tab]?.nodes ?? [])
+    .filter(pr => pr?.number != null)
+    .map(({ commits, stackEntry, stack, ...pr }) => ({
+      ...pr,
+      statusCheckRollup: (commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? []).map(toCheck),
+      stack: stackOf({ stackEntry, stack }),
+    }))]));
 }
 
 export default class PullRequests extends View {
@@ -227,24 +220,30 @@ export default class PullRequests extends View {
     this.loading = true;
     this.acting = {}; // action key -> true while a gh action is in flight
     this.fetching = 0; // refreshes in flight; the refresh icon spins meanwhile
-    cx.timer.every(POLL_MS, (cx) => this.refresh(cx));
+    this.backoffMs = 0;
+    this.backoffUntil = 0;
+    cx.timer.every(POLL_MS, (cx) => this.refresh(cx, true));
     this.refresh(cx);
   }
 
-  refresh(cx) {
+  /** `poll`: from the timer, which skips while a refresh runs or GitHub has rate-limited us. */
+  refresh(cx, poll = false) {
+    if (poll && (this.fetching > 0 || Date.now() < this.backoffUntil)) return;
     this.fetching++;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await Promise.all(TABS.map(async (tab) => {
-          const list = this.lists[tab];
-          try {
-            list.prs = await loadPrs(LISTS[tab].filter);
-            list.error = null;
-          } catch (e) {
-            list.error = e.message ?? String(e);
-          }
-        }));
+        const lists = await loadPrs();
+        for (const tab of TABS) this.lists[tab] = { prs: lists[tab], error: null };
+        this.backoffMs = 0;
+      } catch (e) {
+        const error = e.message ?? String(e);
+        for (const tab of TABS) this.lists[tab].error = error;
+        // Rate-limited: wait 1, 2, 4… up to 15 minutes before polling again.
+        if (RATE_LIMITED.test(error)) {
+          this.backoffMs = Math.min(Math.max(this.backoffMs * 2, 60_000), 15 * 60_000);
+          this.backoffUntil = Date.now() + this.backoffMs;
+        }
       } finally {
         this.loading = false;
         this.fetching--;
