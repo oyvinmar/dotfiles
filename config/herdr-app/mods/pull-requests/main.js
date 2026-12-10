@@ -168,15 +168,33 @@ const TABS = /** @type {const} */ (["mine", "review"]);
 const TAB_KEY = "pull-requests.tab";
 
 const PR_FIELDS = `
-  number title body url isDraft reviewDecision
+  id number title body url isDraft reviewDecision
   repository { nameWithOwner } author { login }
   stackEntry { position }
   stack { size entries(first: 50) { nodes { position pullRequest { number title state } } } }
-  commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }`;
+
+/** The per-check detail, fetched only for PRs whose rollup isn't plainly green:
+ *  ~70 contexts per PR made the list query take 4-7 s. */
+const CHECK_FIELDS = `
+  id commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
     __typename
     ... on CheckRun { name status conclusion startedAt detailsUrl checkSuite { workflowRun { workflow { name } } } }
     ... on StatusContext { context state targetUrl createdAt }
   } } } } } }`;
+
+async function graphql(query) {
+  const r = await exec("gh", ["api", "graphql", "-f", `query=${query}`]);
+  let json = null;
+  try { json = JSON.parse(r.stdout); } catch { /* reported below */ }
+  if (r.code !== 0 || !json?.data) {
+    throw new Error(json?.errors?.[0]?.message ?? json?.message ?? (r.stderr || r.stdout || "gh api graphql failed").trim());
+  }
+  return json.data;
+}
+
+/** Stands in for the checks of a PR whose rollup is green. */
+const GREEN = [{ __typename: "CheckRun", name: "rollup", status: "COMPLETED", conclusion: "SUCCESS" }];
 
 /** A check context in the shape `gh pr view --json statusCheckRollup` gives. */
 function toCheck(c) {
@@ -190,23 +208,28 @@ function toCheck(c) {
  * GraphQL request: `{ mine: [...], review: [...] }`. A request per PR, all at
  * once, tripped GitHub's secondary rate limit. Throws if the request fails.
  */
-async function loadPrs() {
+async function loadPrs(onList) {
   const searches = TABS.map(tab =>
     `${tab}: search(query: ${JSON.stringify(`is:pr is:open ${LISTS[tab].query}`)}, type: ISSUE, first: 30) { nodes { ...pr } }`);
-  const query = `query { ${searches.join("\n")} }\nfragment pr on PullRequest { ${PR_FIELDS} }`;
-  const r = await exec("gh", ["api", "graphql", "-f", `query=${query}`]);
-  let json = null;
-  try { json = JSON.parse(r.stdout); } catch { /* reported below */ }
-  if (r.code !== 0 || !json?.data) {
-    throw new Error(json?.errors?.[0]?.message ?? json?.message ?? (r.stderr || r.stdout || "gh api graphql failed").trim());
-  }
-  return Object.fromEntries(TABS.map(tab => [tab, (json.data[tab]?.nodes ?? [])
+  const data = await graphql(`query { ${searches.join("\n")} }\nfragment pr on PullRequest { ${PR_FIELDS} }`);
+  const rollupState = (pr) => pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null;
+  const shape = (details) => Object.fromEntries(TABS.map(tab => [tab, (data[tab]?.nodes ?? [])
     .filter(pr => pr?.number != null)
-    .map(({ commits, stackEntry, stack, ...pr }) => ({
+    .map(({ id, commits, stackEntry, stack, ...pr }) => ({
       ...pr,
-      statusCheckRollup: (commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? []).map(toCheck),
+      statusCheckRollup: details.get(id) ?? (rollupState({ commits }) === "SUCCESS" ? GREEN : null),
       stack: stackOf({ stackEntry, stack }),
     }))]));
+  onList?.(shape(new Map())); // the list shows now; the check details follow
+  // Second request: contexts for PRs that aren't green (failing, pending, or a superseded failed run).
+  const ids = [...new Set(TABS.flatMap(tab => (data[tab]?.nodes ?? [])
+    .filter(pr => pr?.id && rollupState(pr) && rollupState(pr) !== "SUCCESS").map(pr => pr.id)))];
+  const details = new Map();
+  if (ids.length) {
+    const d = await graphql(`query { nodes(ids: ${JSON.stringify(ids)}) { ... on PullRequest { ${CHECK_FIELDS} } } }`);
+    for (const n of d.nodes ?? []) if (n?.id) details.set(n.id, (n.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? []).map(toCheck));
+  }
+  return shape(details);
 }
 
 export default class PullRequests extends View {
@@ -233,8 +256,19 @@ export default class PullRequests extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const lists = await loadPrs();
-        for (const tab of TABS) this.lists[tab] = { prs: lists[tab], error: null };
+        const apply = (lists, partial) => {
+          for (const tab of TABS) {
+            // Until the details arrive, keep the checks from the last refresh instead of blanking the dots.
+            const old = new Map(this.lists[tab].prs.map(p => [`${p.repository?.nameWithOwner}#${p.number}`, p.statusCheckRollup]));
+            const prs = partial
+              ? lists[tab].map(p => p.statusCheckRollup ? p : { ...p, statusCheckRollup: old.get(`${p.repository?.nameWithOwner}#${p.number}`) ?? [] })
+              : lists[tab];
+            this.lists[tab] = { prs, error: null };
+          }
+          this.loading = false;
+          cx.notify();
+        };
+        apply(await loadPrs((l) => apply(l, true)), false);
         this.backoffMs = 0;
       } catch (e) {
         const error = e.message ?? String(e);
