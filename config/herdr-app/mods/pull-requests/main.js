@@ -291,9 +291,11 @@ export default class PullRequests extends View {
     this.lastRefresh = Date.now();
     this.fetching++;
     if (!poll) this.spinning++;
-    cx.notify();
+    // Everything that can throw runs in the task, whose `finally` undoes the counts:
+    // a count left up spins the icon forever and skips every poll.
     cx.spawn(async (cx) => {
       try {
+        cx.notify();
         const apply = (lists, partial) => {
           for (const tab of TABS) {
             // Until the details arrive, keep the checks from the last refresh instead of blanking the dots.
@@ -332,14 +334,17 @@ export default class PullRequests extends View {
     cx.notify();
   }
 
-  async action(label, fn, cx) {
+  /** Runs a gh action, then refreshes. In a task: the click's `cx` is stale after an `await`. */
+  action(label, fn, cx) {
     if (this.acting[label]) return;
     this.acting[label] = true;
     cx.notify();
-    try { await fn(); } finally {
-      this.acting[label] = false;
-      this.refresh(cx);
-    }
+    cx.spawn(async (cx) => {
+      try { await fn(); } finally {
+        this.acting[label] = false;
+        this.refresh(cx);
+      }
+    });
   }
 
   /** Merge dialog: the squash commit's description, editable, then `gh pr merge`
