@@ -1,9 +1,13 @@
 // @ts-check
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { exec, theme, run, props, settings, shared, setShared, openOverlay, closeOverlay, notify } from "herdr";
+import { exec, theme, run, props, settings, shared, setShared, openOverlay, closeOverlay, notify, window } from "herdr";
 
-const POLL_MS = 30_000;
+/** How often to refresh: often while the window is in front, gently behind
+ *  other apps, not at all while it's hidden. A tick checks which applies. */
+const POLL_ACTIVE_MS = 10_000;
+const POLL_BACKGROUND_MS = 60_000;
+const TICK_MS = 2_000;
 /** Bumped by the merge dialog so the panel refreshes right away. */
 const MERGED_KEY = "pull-requests.merged";
 /** GitHub's refusal to merge a stacked PR through GraphQL (`gh pr merge`). */
@@ -161,20 +165,22 @@ function ciColor(status, t) {
 /** The segmented control's lists. "review" is GitHub's own Review requests list:
  *  asked of me by name or through one of my teams. */
 const LISTS = {
-  mine: { label: "Mine", query: "author:@me", empty: "No open pull requests" },
+  // `null`: from viewer.pullRequests, not search, whose index lags new and closed PRs.
+  mine: { label: "Mine", query: null, empty: "No open pull requests" },
   review: { label: "Review requested", query: "review-requested:@me", empty: "No reviews requested" },
 };
 const TABS = /** @type {const} */ (["mine", "review"]);
 const TAB_KEY = "pull-requests.tab";
 
 const PR_FIELDS = `
-  id number title body url isDraft reviewDecision
+  id number title body url state isDraft reviewDecision
   repository { nameWithOwner } author { login }
   stackEntry { position }
   stack { size entries(first: 50) { nodes { position pullRequest { number title state } } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }`;
 
-/** The per-check detail, fetched only for PRs whose rollup isn't plainly green:
+/** The per-check detail, fetched only for PRs whose rollup is failing (it may be
+ *  a superseded run; a pending rollup has no failure to hide):
  *  ~70 contexts per PR made the list query take 4-7 s. */
 const CHECK_FIELDS = `
   id commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
@@ -193,8 +199,12 @@ async function graphql(query) {
   return json.data;
 }
 
-/** Stands in for the checks of a PR whose rollup is green. */
-const GREEN = [{ __typename: "CheckRun", name: "rollup", status: "COMPLETED", conclusion: "SUCCESS" }];
+/** Stands in for the checks of a PR whose rollup needs no detail. */
+const STAND_IN = {
+  SUCCESS: [{ __typename: "CheckRun", name: "rollup", status: "COMPLETED", conclusion: "SUCCESS" }],
+  PENDING: [{ __typename: "CheckRun", name: "rollup", status: "IN_PROGRESS", conclusion: null }],
+  EXPECTED: [{ __typename: "CheckRun", name: "rollup", status: "QUEUED", conclusion: null }],
+};
 
 /** A check context in the shape `gh pr view --json statusCheckRollup` gives. */
 function toCheck(c) {
@@ -209,21 +219,26 @@ function toCheck(c) {
  * once, tripped GitHub's secondary rate limit. Throws if the request fails.
  */
 async function loadPrs(onList) {
-  const searches = TABS.map(tab =>
-    `${tab}: search(query: ${JSON.stringify(`is:pr is:open ${LISTS[tab].query}`)}, type: ISSUE, first: 30) { nodes { ...pr } }`);
-  const data = await graphql(`query { ${searches.join("\n")} }\nfragment pr on PullRequest { ${PR_FIELDS} }`);
+  const lists = TABS.map(tab => LISTS[tab].query
+    ? `${tab}: search(query: ${JSON.stringify(`is:pr is:open ${LISTS[tab].query}`)}, type: ISSUE, first: 30) { nodes { ...pr } }`
+    : `${tab}: viewer { pullRequests(states: OPEN, first: 30, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { ...pr } } }`);
+  const raw = await graphql(`query { ${lists.join("\n")} }\nfragment pr on PullRequest { ${PR_FIELDS} }`);
+  const data = Object.fromEntries(TABS.map(tab => [tab, {
+    // Search can still list a PR merged or closed a moment ago.
+    nodes: (raw[tab]?.pullRequests?.nodes ?? raw[tab]?.nodes ?? []).filter(pr => pr?.number != null && pr.state === "OPEN"),
+  }]));
   const rollupState = (pr) => pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null;
+  const failing = (pr) => ["FAILURE", "ERROR"].includes(rollupState(pr));
   const shape = (details) => Object.fromEntries(TABS.map(tab => [tab, (data[tab]?.nodes ?? [])
-    .filter(pr => pr?.number != null)
     .map(({ id, commits, stackEntry, stack, ...pr }) => ({
       ...pr,
-      statusCheckRollup: details.get(id) ?? (rollupState({ commits }) === "SUCCESS" ? GREEN : null),
+      statusCheckRollup: details.get(id) ?? STAND_IN[rollupState({ commits })] ?? null,
       stack: stackOf({ stackEntry, stack }),
     }))]));
   onList?.(shape(new Map())); // the list shows now; the check details follow
-  // Second request: contexts for PRs that aren't green (failing, pending, or a superseded failed run).
+  // Second request: contexts for failing PRs (a real failure, or a superseded failed run).
   const ids = [...new Set(TABS.flatMap(tab => (data[tab]?.nodes ?? [])
-    .filter(pr => pr?.id && rollupState(pr) && rollupState(pr) !== "SUCCESS").map(pr => pr.id)))];
+    .filter(pr => pr?.id && failing(pr)).map(pr => pr.id)))];
   const details = new Map();
   if (ids.length) {
     const d = await graphql(`query { nodes(ids: ${JSON.stringify(ids)}) { ... on PullRequest { ${CHECK_FIELDS} } } }`);
@@ -242,17 +257,34 @@ export default class PullRequests extends View {
     this.lists = { mine: { prs: [], error: null }, review: { prs: [], error: null } };
     this.loading = true;
     this.acting = {}; // action key -> true while a gh action is in flight
-    this.fetching = 0; // refreshes in flight; the refresh icon spins meanwhile
+    this.fetching = 0; // refreshes in flight
+    this.spinning = 0; // of those, ones asked for (button, action): the refresh icon spins meanwhile
     this.backoffMs = 0;
     this.backoffUntil = 0;
-    cx.timer.every(POLL_MS, (cx) => this.refresh(cx, true));
+    this.lastRefresh = 0;
+    this.wasActive = window()?.active ?? false;
+    cx.timer.every(TICK_MS, (cx) => this.tick(cx));
     this.refresh(cx);
   }
 
-  /** `poll`: from the timer, which skips while a refresh runs or GitHub has rate-limited us. */
+  /** Polls when due for the window's state, and at once when it comes to the front. */
+  tick(cx) {
+    const w = window();
+    const active = w?.active ?? false;
+    const cameForward = active && !this.wasActive;
+    this.wasActive = active;
+    if (!w?.visible) return;
+    const every = active ? POLL_ACTIVE_MS : POLL_BACKGROUND_MS;
+    if (cameForward || Date.now() - this.lastRefresh >= every) this.refresh(cx, true);
+  }
+
+  /** `poll`: from the timer, which skips while a refresh runs or GitHub has rate-limited us.
+   *  A poll doesn't spin the refresh icon: it runs often and the list updates in place. */
   refresh(cx, poll = false) {
     if (poll && (this.fetching > 0 || Date.now() < this.backoffUntil)) return;
+    this.lastRefresh = Date.now();
     this.fetching++;
+    if (!poll) this.spinning++;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -281,6 +313,8 @@ export default class PullRequests extends View {
       } finally {
         this.loading = false;
         this.fetching--;
+        if (!poll) this.spinning--;
+        this.lastRefresh = Date.now(); // the interval runs from the end of a refresh
         cx.notify();
       }
     });
@@ -447,7 +481,7 @@ export default class PullRequests extends View {
       .text_size(12)
       .child(div().flex_1().truncate().font_medium().text_color(t.foreground).child("Pull requests"))
       .child(iconButton("pr-refresh", "mods/pull-requests/refresh.svg", "Refresh",
-        (_e, cx) => this.refresh(cx), this.fetching > 0))
+        (_e, cx) => this.refresh(cx), this.spinning > 0))
       .child(iconButton("pr-close", "mods/pane/close.svg", "Hide · ⌘⇧H",
         () => run("layout.hide", { id: "prs" })));
 
@@ -481,7 +515,8 @@ export default class PullRequests extends View {
     const { prs, error } = this.lists[this.tab];
     const mine = this.tab === "mine";
     if (this.loading && !prs.length) return card(notice("Loading pull requests…"));
-    if (error) return card(notice("Couldn't load pull requests", error));
+    // A failed refresh with a list already shown (a network blip) keeps the list, with the error above it.
+    if (error && !prs.length) return card(notice("Couldn't load pull requests", error));
     if (!prs.length) return card(notice(LISTS[this.tab].empty));
 
     const byRepo = new Map();
@@ -502,8 +537,13 @@ export default class PullRequests extends View {
       for (const pr of prs) rows.push(this.prRow(pr, repo, t, mine));
     }
 
+    const stale = error && div().id("pr-stale").flex_none().mx(10).mb(2).px(8).py(4).rounded(6)
+      .bg(t.hover).text_size(11).text_color(t.ansi3).truncate().tooltip(error)
+      .child("Couldn't refresh · showing the last list");
     return card(
-      v_flex().id("pr-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(2).children(rows)
+      v_flex().flex_1().min_h(0)
+        .when(Boolean(stale), el => el.child(stale))
+        .child(v_flex().id("pr-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(2).children(rows))
     );
   }
 
