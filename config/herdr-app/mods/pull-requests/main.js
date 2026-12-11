@@ -87,6 +87,12 @@ function cleanBody(body) {
   return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
+/** A preview deploy linked from the description, e.g. the Cloudflare bot's
+ *  `☁️ [Open preview](https://pr-123-….workers.dev)`, or null. */
+function previewUrl(body) {
+  return (body ?? "").match(/\[[^\]]*\bpreview\b[^\]]*\]\((https?:\/\/[^)\s]+)\)/i)?.[1] ?? null;
+}
+
 const FAILED = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"]);
 const PASSED = new Set(["SUCCESS", "SKIPPED", "NEUTRAL"]);
 
@@ -557,6 +563,7 @@ export default class PullRequests extends View {
       : null;
     const failed = ci === "failure" ? failedChecks(pr.statusCheckRollup) : [];
     const failedRuns = failedRunIds(failed);
+    const preview = previewUrl(pr.body);
 
     const dot = div().id(`ci-${key}`).flex().size(16).mt(1).flex_none().items_center().justify_center()
       .rounded(5).tooltip(ciTooltip(ci, failed.length))
@@ -582,6 +589,10 @@ export default class PullRequests extends View {
     const actions = [
       actionButton(`open-${key}`, "Open", "open", t, {
         onClick: () => exec("open", [pr.url]),
+      }),
+      preview && actionButton(`preview-${key}`, "Preview", "preview", t, {
+        tooltip: preview,
+        onClick: () => exec("open", [preview]),
       }),
       mine && failedRuns.length > 0 && actionButton(`rerun-${key}`, "Re-run failed", "refresh", t, {
         busy: !!this.acting[`rerun-${key}`],
